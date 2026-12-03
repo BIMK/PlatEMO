@@ -1,9 +1,5 @@
 function [Population,W] = MASSRMAMOEADWeights(Population,W,Z,Archive)
-%MASSRMAMOEADWeights - Adapt decomposition weights using the archive.
-%
-%   Remove crowded subproblems, then insert sparse archive solutions
-%   sequentially. New weights are normalized inverse distances from the
-%   ideal point Z.
+% Replace crowded subproblems with sparse archive members
 
 %------------------------------- Copyright --------------------------------
 % Copyright (c) 2026 BIMK Group. You are free to use the PlatEMO for
@@ -16,14 +12,11 @@ function [Population,W] = MASSRMAMOEADWeights(Population,W,Z,Archive)
 
     N     = numel(Population);
     M     = size(W,2);
-    count = min([max(1,floor(0.05*N)),numel(Archive),N-1]);
-    if count < 1
-        return;
-    end
+    count = min(max(1,floor(0.05*N)),numel(Archive));
 
     % Remove the most crowded subproblems
     for i = 1 : count
-        D                    = MASSRFeatures.distance(Population.objs,Population.objs);
+        D                    = pdist2(Population.objs,Population.objs);
         D(1:size(D,1)+1:end) = inf;
         D                    = sort(D,2);
         sparsity             = prod(D(:,1:min(M,size(D,2)-1)),2);
@@ -36,7 +29,7 @@ function [Population,W] = MASSRMAMOEADWeights(Population,W,Z,Archive)
     available = true(1,numel(Archive));
     for i = 1 : count
         candidates          = find(available);
-        D                   = MASSRFeatures.distance(Archive(candidates).objs,Population.objs);
+        D                   = pdist2(Archive(candidates).objs,Population.objs);
         D                   = sort(D,2);
         sparsity            = prod(D(:,1:min(M,size(D,2))),2);
         [~,best]            = max(sparsity);

@@ -1,6 +1,6 @@
 classdef MASSRCMODRL < ALGORITHM
 % <2026> <multi> <real> <constrained>
-% Constrained multi-objective optimization with MASSR states
+% Multi-agent self-supervised state representation for CMODRL
 
 %------------------------------- Reference --------------------------------
 % X. Liu, Y. Tian, S. Yang, Z. Sheng, and X. Zhang. A multi-agent
@@ -17,82 +17,104 @@ classdef MASSRCMODRL < ALGORITHM
 
     methods
         function main(Algorithm,Problem)
-            %% Generate the two populations and archive
-            N                      = Problem.N;
-            N2                     = ceil(N/2);
-            Population1            = Problem.Initialization(N);
-            Population2            = Problem.Initialization(N2);
-            [Archive,~,~]          = MASSRCMODRLSelection([Population1,Population2],N,1,0);
-            [Population1,Fitness1] = MASSRCMODRLSelection(Population1,N,1,0);
-            [Population2,Fitness2] = MASSRCMODRLSelection(Population2,N2,0,0);
+            %% Parameter setting
+            reward_step = Algorithm.ParameterSet(5);
 
-            %% Initialize representation learning
+            %% Initialize the agents and populations
+            network = struct('ActorHiddenSizes',[30 30],'CriticHiddenSizes',[30 30]);
+            options = struct('DiscountFactor',0.95,'MiniBatchSize',32,'ReplayCapacity',200);
+            % MASSR uses a normalized action to configure the current CV scale.
+            Agent = MULTIAGENT({'DDPG',@(s)s(:,1),[0 1],network;
+                                'DDQN',@(s)s(:,2),2,network},@MASSRCMODRLReward,options);
+            N  = Problem.N;
+            N2 = ceil(N/2);
+            run.Population1 = Problem.Initialization(N);
+            run.Population2 = Problem.Initialization(N2);
+            Archive         = EnvironmentalSelection([run.Population1,run.Population2],N,true);
+            run.Fitness1    = CalFitness(run.Population1.objs,run.Population1.cons);
+            run.Fitness2    = CalFitness(run.Population2.objs);
+            initialCV       = mean(sum(max(0,run.Population1.cons),2));
+            action          = {rand/5,2};
+            epsilon         = double(action{1})*initialCV;
+
+            %% Collect early observations for MASSR
             warmFE     = ceil(0.2*Problem.maxFE);
-            encoder    = MASSREncoder(Problem.D+Problem.M,'CMODRL');
-            controller = [];
+            roles      = [1 1;2 2;3 7;4 8;5 9;10 11];
+            encoder    = MASSREncoder(Problem.D+Problem.M,roles);
+            [X,G]      = MASSRFeatures(run.Population1,Problem,run.Population1,0,0,0);
+            encoder.collect(X,G);
+            experience = cell(0,4);
+            generation = 0;
+            step       = 0;
             stagnation = 0;
-            window     = max(1,0.1*Problem.maxFE/(N+N2));
-            encoder.collect(MASSRFeatures.observation(Population1,Problem), ...
-            MASSRFeatures.guidance(Population1,[],Problem,0,0,0));
+            window     = 0.1*Problem.maxFE/(N+N2);
 
-            %% Optimization
+            %% Three-stage search: initial GA, random configuration, and learned configuration
             while Algorithm.NotTerminated(Archive)
-                % Train MASSR once at the random-collection boundary
-                if ~encoder.Ready && Problem.FE == warmFE
+                generation = generation+1;
+                % Train once at a decision boundary and encode the collected transitions.
+                if ~encoder.Ready && Problem.FE >= warmFE && step == 0
                     encoder.fit();
-                    controller = MASSRCMODRLPolicy();
+                    state = Agent.State(encoder.encode(X));
+                    Agent.Action(state);  % Initialize the original agent networks before replay training
+                    MASSRReplay(Agent,encoder,experience);
+                    experience = cell(0,4);
+                    Agent.Train();
                 end
 
-                % Select random or learned configuration actions
-                if encoder.Ready
-                    state  = encoder.encode(MASSRFeatures.observation(Population1,Problem));
-                    action = controller.act(state);
-                    limit  = Problem.maxFE;
-                else
-                    action = [rand;randi(2)];
-                    limit  = warmFE;
+                % Keep the initial GA configuration for the first 100 generations.
+                if generation > 100 && step == 0
+                    startX       = X;
+                    startArchive = Archive;
+                    survival     = 0;
+                    if encoder.Ready
+                        state = Agent.State(encoder.encode(X));
+                    end
+                    averageCV = mean(sum(max(0,run.Population1.cons),2));
+                    if averageCV == 0
+                        % Reinitialize the tolerance scale as in CMODRL (Equation 17).
+                        averageCV = initialCV;
+                    end
+                    if generation <= 600 || ~encoder.Ready || rand < 0.05
+                        action = {rand/5,randi(2)};
+                    else
+                        action = Agent.Action(state);
+                    end
+                    epsilon = double(action{1})*averageCV;
                 end
 
-                % Generate offspring within the current FE limit
-                LastPopulation = Population1;
+                % Hold the selected tolerance and operator for reward_step generations.
+                LastPopulation = run.Population1;
                 LastArchive    = Archive;
-                averageCV      = mean(sum(max(0,Population1.cons),2));
-                epsilon        = action(1)*averageCV;
-                count          = min(N+N2,limit-Problem.FE);
-                n1             = min(N,count);
-                n2             = count - n1;
-                Offspring1     = MASSRCMODRLOffspring(Problem,Population1,Fitness1,action(2),n1);
-                Offspring2     = MASSRCMODRLOffspring(Problem,Population2,Fitness2,action(2),n2);
-                children       = [Offspring1,Offspring2];
+                [run,Archive,offspringSurvival,children] = MASSRCMODRLGeneration(Problem,run,Archive,action{2},epsilon);
 
-                % Update the archive and both populations
-                [Archive,~,~]                   = MASSRCMODRLSelection([Archive,children],N,1,0);
-                [Population1,Fitness1,selected] = MASSRCMODRLSelection([Population1,children],N,2,epsilon);
-                [Population2,Fitness2]          = MASSRCMODRLSelection([Population2,children],N2,0,0);
-
-                % Compute the shared archive-improvement reward
-                old         = LastArchive.objs;
-                now         = Archive.objs;
-                convergence = mean(sum(old,2)) - mean(sum(now,2));
-                diversity   = sum(max(now,[],1)-min(now,[],1)) - sum(max(old,[],1)-min(old,[],1));
-                feasibility = mean(sum(max(0,LastArchive.cons),2)) - mean(sum(max(0,Archive.cons),2));
-                reward      = convergence + diversity + feasibility;
-                improvement = MASSRFeatures.change(mean(sum(old,2)),mean(sum(now,2)));
-                if improvement > 1e-6
-                    stagnation = 0;
+                % Observe each generation during representation learning.
+                if ~encoder.Ready
+                    before      = mean(sum(LastArchive.objs,2));
+                    improvement = (before-mean(sum(Archive.objs,2)))/max(abs(before),1e-12);
+                    stagnation  = (stagnation+1)*(improvement<=1e-6);
+                    replacement = mean(arrayfun(@(p)any(p==children),run.Population1));
+                    [X,G]       = MASSRFeatures(run.Population1,Problem,LastPopulation,improvement,stagnation/window,replacement);
+                    encoder.collect(X,G);
                 else
-                    stagnation = stagnation + 1;
+                    X = MASSRFeatures(run.Population1,Problem);
                 end
 
-                % Store a policy transition or a representation sample
-                replacement = sum(selected(N+1:end))/N;
-                X           = MASSRFeatures.observation(Population1,Problem);
-                if encoder.Ready
-                    controller.remember(state,action,reward,encoder.encode(X),Problem.FE>=Problem.maxFE);
-                    controller.train();
-                else
-                    encoder.collect(X,MASSRFeatures.guidance(Population1,LastPopulation, ...
-                    Problem,improvement,stagnation/window,replacement));
+                % Reward the whole decision interval, including offspring survival in the archive.
+                if generation > 100
+                    survival = survival+offspringSurvival;
+                    step = step+1;
+                    if step == reward_step || Problem.FE >= Problem.maxFE
+                        reward = Agent.Reward(startArchive,Archive,survival/step);
+                        if encoder.Ready
+                            nextState = Agent.State(encoder.encode(X));
+                            Agent.StoreExperience(state,action,reward,nextState);
+                            Agent.Train();
+                        else
+                            experience(end+1,:) = {startX,action,reward,X};
+                        end
+                        step = 0;
+                    end
                 end
             end
         end

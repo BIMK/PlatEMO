@@ -1,6 +1,6 @@
 classdef MASSRMAMOEAD < ALGORITHM
 % <2026> <multi> <real>
-% Multi-agent self-supervised state representation with MOEA/D
+% Multi-agent self-supervised state representation for MAMOEA/D
 
 %------------------------------- Reference --------------------------------
 % X. Liu, Y. Tian, S. Yang, Z. Sheng, and X. Zhang. A multi-agent
@@ -15,161 +15,99 @@ classdef MASSRMAMOEAD < ALGORITHM
 % Computational Intelligence Magazine, 2017, 12(4): 73-87".
 %--------------------------------------------------------------------------
 
-    properties(SetAccess = private)
-        ReferenceFront;    % Fixed Pareto reference set used for IGD rewards
-    end
-
     methods
         function main(Algorithm,Problem)
-            %% Initialize decomposition and reference settings
-            [W,Problem.N]            = UniformPoint(Problem.N,Problem.M);
-            N                        = Problem.N;
-            warmFE                   = ceil(0.2*Problem.maxFE);
-            Algorithm.ReferenceFront = MASSRMAMOEADReference(Problem);
+            %% Initialize decomposition and four DDQN configuration agents
+            [W,Problem.N] = UniformPoint(Problem.N,Problem.M);
+            N             = Problem.N;
+            network       = struct('CriticHiddenSizes',[64 64]);
+            options       = struct('LearningRate',1e-4,'MiniBatchSize',32,'ReplayCapacity',5000);
+            Agent         = MULTIAGENT({'DDQN',@(s)s(:,1),2,network;
+                                       'DDQN',@(s)s(:,2),4,network;
+                                       'DDQN',@(s)s(:,3),4,network;
+                                       'DDQN',@(s)s(:,4),4,network},@MASSRMAMOEADReward,options);
 
-            %% Generate the initial population and archive
-            Population      = Problem.Initialization();
-            Archive         = Population;
-            Z               = min(Population.objs,[],1);
-            [~,neighbors]   = sort(MASSRFeatures.distance(W,W),2);
-            interval        = max(1,floor(0.05*Problem.maxFE/N));
-            cooling         = interval;
-            Toptions        = [15,20,25,30];
-            Foptions        = [0.4,0.5,0.6,0.7];
-            score           = IGD(Population,Algorithm.ReferenceFront);
-            [~,tracker]     = MASSRMAMOEADReward(score,[]);
-            stagnation      = 0;
-            stagnationScale = max(1,0.1*Problem.maxFE/N);
+            %% Generate random population and decomposition neighborhoods
+            Population    = Problem.Initialization();
+            Archive       = Population;
+            Z             = min(Population.objs,[],1);
+            [~,neighbors] = sort(pdist2(W,W),2);
+            interval      = floor(0.05*Problem.maxFE/N);
+            cooling       = interval;
+            score         = IGD(Population,Problem.optimum);
+            Agent.Reward(score);
+            stagnation    = 0;
+            window        = 0.1*Problem.maxFE/N;
 
-            %% Initialize representation learning
-            encoder = MASSREncoder(Problem.D+Problem.M,'MAMOEAD');
-            encoder.collect(MASSRFeatures.observation(Population,Problem), ...
-            MASSRFeatures.guidance(Population,[],Problem,0,0,0));
-            controller = [];
+            %% Collect early observations for MASSR
+            warmFE  = ceil(0.2*Problem.maxFE);
+            % Each column selects six guidance targets for one agent
+            roles   = [1 1 1 1;2 4 2 2;3 5 7 7;4 7 8 10;5 8 9 11;6 9 11 12];
+            encoder = MASSREncoder(Problem.D+Problem.M,roles);
+            [X,G]   = MASSRFeatures(Population,Problem,Population,0,0,0);
+            encoder.collect(X,G);
+            warmup  = cell(0,4);
 
             %% Optimization
             while Algorithm.NotTerminated(Population)
-                % Train MASSR once at the random-collection boundary
-                if ~encoder.Ready && Problem.FE == warmFE
+                % Train MASSR once and freeze the state representation
+                if ~encoder.Ready && Problem.FE >= warmFE
                     encoder.fit();
-                    controller = MASSRMAMOEADPolicy();
+                    % Encode warm-up transitions with the frozen representation.
+                    MASSRReplay(Agent,encoder,warmup);
+                    warmup = cell(0,4);
+                    state  = Agent.State(encoder.encode(X));
                 end
+                available = cooling==0 && Problem.FE<0.9*Problem.maxFE;
 
-                % Select the four configuration actions
-                available = availableActions(cooling,Problem.FE,Problem.maxFE);
+                % Select a configuration from the agent-specific states
                 if encoder.Ready
-                    state    = encoder.encode(MASSRFeatures.observation(Population,Problem));
-                    progress = (Problem.FE-warmFE)/max(Problem.maxFE-warmFE-N,1);
-                    action   = controller.act(state,available,progress);
-                    limit    = Problem.maxFE;
-                else
-                    action = zeros(4,1);
-                    for k = 1 : 4
-                        valid     = find(available(:,k));
-                        action(k) = valid(randi(numel(valid)));
+                    action = Agent.Action(state);
+                    % Apply the cooldown before storing the executed configuration.
+                    if ~available
+                        action{1} = 1;
                     end
-                    limit = warmFE;
+                    limit = Problem.maxFE;
+                else
+                    action = {randi(1+available),randi(4),randi(4),randi(4)};
+                    limit  = warmFE;
                 end
 
-                % Adjust weights when the selected action is available
-                LastPopulation = Population;
-                if action(1) == 2
+                % Adjust weights when the cooldown permits adaptation
+                previous = Population;
+                if action{1} == 2
                     [Population,W] = MASSRMAMOEADWeights(Population,W,Z,Archive);
-                    [~,neighbors]  = sort(MASSRFeatures.distance(W,W),2);
+                    [~,neighbors]  = sort(pdist2(W,W),2);
                     cooling        = interval;
                 end
 
-                % Generate offspring and update decomposition subproblems
-                T            = min(Toptions(action(2)),N);
-                count        = min(N,limit-Problem.FE);
-                order        = randperm(N);
-                Offspring    = Population([]);
-                replacements = 0;
-                for i = order(1:count)
-                    if rand < 0.8
-                        mating = neighbors(i,1:T);
-                    else
-                        mating = 1 : N;
-                    end
-                    pool             = mating(mating~=i);
-                    parent           = pool(randperm(numel(pool),5));
-                    child            = MASSRMAMOEADOperator(Problem,Population(i).dec, ...
-                        Population(parent).decs,action(3),Foptions(action(4)));
-                    Offspring(end+1) = child;
-                    Z                = min(Z,child.obj);
-                    candidates       = mating(randperm(numel(mating)));
-                    old              = max(abs(Population(candidates).objs-Z).*max(W(candidates,:),1e-6),[],2);
-                    new              = max(abs(child.obj-Z).*max(W(candidates,:),1e-6),[],2);
-                    selected         = candidates(find(new<old,2));
-                    if ~isempty(selected)
-                        Population(selected) = child;
-                    end
-                    replacements = replacements + numel(selected);
-                end
+                % Generate offspring and replace neighboring subproblems
+                count = min(N,ceil(limit-Problem.FE));
+                [Population,Z,children,replacements] = MASSRMAMOEADGeneration(Problem,Population,W,Z,neighbors,action,count);
 
-                % Update the archive and best-so-far IGD reward
-                Archive          = updateArchive(Archive,Offspring,floor(1.5*N));
-                cooling          = max(cooling-1,0);
-                previousScore    = score;
-                score            = IGD(Population,Algorithm.ReferenceFront);
-                [reward,tracker] = MASSRMAMOEADReward(score,tracker);
-                improvement      = (previousScore-score)/max(abs(previousScore),1e-12);
-                if improvement > 1e-6
-                    stagnation = 0;
-                else
-                    stagnation = stagnation + 1;
-                end
+                % Maintain the archive and calculate the shared IGD reward
+                Archive       = MASSRMAMOEADArchive(Archive,children,floor(1.5*N));
+                cooling       = max(cooling-1,0);
+                previousScore = score;
+                score         = IGD(Population,Problem.optimum);
+                reward        = Agent.Reward(score);
 
-                % Store a policy transition or a representation sample
-                Xnext = MASSRFeatures.observation(Population,Problem);
+                % Update the agents or collect representation-learning targets
                 if encoder.Ready
-                    nextState     = encoder.encode(Xnext);
-                    nextAvailable = availableActions(cooling,Problem.FE,Problem.maxFE);
-                    controller.remember(state,action,reward,nextState, ...
-                    Problem.FE>=Problem.maxFE,nextAvailable);
-                    controller.train();
+                    X         = MASSRFeatures(Population,Problem);
+                    nextState = Agent.State(encoder.encode(X));
+                    Agent.StoreExperience(state,action,reward,nextState);
+                    Agent.Train();
+                    state = nextState;
                 else
-                    encoder.collect(Xnext,MASSRFeatures.guidance(Population,LastPopulation, ...
-                    Problem,improvement,stagnation/stagnationScale,min(replacements/N,1)));
+                    improvement = (previousScore-score)/max(abs(previousScore),1e-12);
+                    stagnation  = (stagnation+1)*(improvement<=1e-6);
+                    oldX        = X;
+                    [X,G]       = MASSRFeatures(Population,Problem,previous,improvement,stagnation/window,min(replacements/N,1));
+                    encoder.collect(X,G);
+                    warmup(end+1,:) = {oldX,action,reward,X};
                 end
             end
         end
-    end
-end
-
-function mask = availableActions(cooling,FE,maxFE)
-%availableActions - Mask unavailable MOEA/D weight adjustments.
-%
-%   Weight adjustment is enabled only after cooldown and before 90% of the
-%   evaluation budget. Other action components remain available.
-
-    mask        = true(4,4);
-    mask(3:4,1) = false;
-    mask(2,1)   = cooling == 0 && FE < 0.9*maxFE;
-end
-
-function Archive = updateArchive(Archive,Offspring,capacity)
-%updateArchive - Maintain a bounded nondominated archive.
-%
-%   Keep unique nondominated objective vectors. If capacity is exceeded,
-%   repeatedly remove the solution with the smallest local distance product.
-
-    Archive        = [Archive,Offspring];
-    rank           = NDSort(Archive.objs,1);
-    Archive        = Archive(rank==1);
-    [~,uniqueRows] = unique(Archive.objs,'rows','stable');
-    Archive        = Archive(uniqueRows);
-    if numel(Archive) <= capacity
-        return;
-    end
-    D                    = MASSRFeatures.distance(Archive.objs,Archive.objs);
-    D(1:size(D,1)+1:end) = inf;
-    while numel(Archive) > capacity
-        ordered         = sort(D,2);
-        sparsity        = prod(ordered(:,1:min(size(D,1)-1,size(Archive.objs,2))),2);
-        [~,remove]      = min(sparsity);
-        Archive(remove) = [];
-        D(remove,:)     = [];
-        D(:,remove)     = [];
     end
 end
